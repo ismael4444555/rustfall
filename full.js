@@ -4328,7 +4328,7 @@ setInterval(() => {
     }
   }
 }, 5e3);
-var types = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".json": "application/json", ".webmanifest": "application/manifest+json", ".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp", ".svg": "image/svg+xml", ".woff2": "font/woff2", ".txt": "text/plain; charset=utf-8" };
+var types = { ".mp3": "audio/mpeg", ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".json": "application/json", ".webmanifest": "application/manifest+json", ".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp", ".svg": "image/svg+xml", ".woff2": "font/woff2", ".txt": "text/plain; charset=utf-8" };
 var json = (res, body) => {
   res.writeHead(200, { "content-type": "application/json", "access-control-allow-origin": "*", "cache-control": "no-store" });
   res.end(JSON.stringify(body));
@@ -4376,7 +4376,7 @@ var server = http.createServer((req, res) => {
     }
     return;
   }
-  const cache = url.startsWith("/game/") ? "public, max-age=31536000, immutable" : url.startsWith("/assets/") ? "public, max-age=604800" : "no-cache";
+  const cache = url.startsWith("/game/") ? "public, max-age=31536000, immutable" : url.startsWith("/assets/") || url.startsWith("/music/") ? "public, max-age=604800" : "no-cache";
   res.writeHead(200, { "content-type": types[path.extname(f)] || "application/octet-stream", "cache-control": cache, "x-content-type-options": "nosniff" });
   fs.createReadStream(f).pipe(res);
 });
