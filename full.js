@@ -3852,6 +3852,7 @@ var require_websocket_server = __commonJS({
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 // node_modules/ws/wrapper.mjs
@@ -3867,18 +3868,21 @@ var import_websocket_server = __toESM(require_websocket_server(), 1);
 // server/full.ts
 var PORT = +(process.env.PORT || 8090);
 var MAX = +(process.env.MAX_PLAYERS || 24);
+var NAME = String(process.env.SERVER_NAME || "Rustfall \xB7 World 1");
+var REGION = String(process.env.SERVER_REGION || "");
 var here = path.dirname(fileURLToPath(import.meta.url));
 var pub = path.join(here, "public-full");
 var RULES = JSON.parse(fs.readFileSync(path.join(here, "full-rules.json"), "utf8"));
 var ITEMS = new Set(RULES.ITEMS);
 var ANIMS = new Set(RULES.ANIM);
-var BAD = ["fuck", "shit", "bitch", "cunt", "nigg", "fag", "rape", "nazi", "dick", "pussy", "whore", "slut", "porn", "sex", "kill yourself", "kys"];
-function cleanName(v) {
-  let n = String(v ?? "").replace(/[^\p{L}\p{N} _-]/gu, "").replace(/\s+/g, " ").trim().slice(0, 16);
+var BAD = ["fuck", "shit", "bitch", "cunt", "nigg", "fag", "rape", "nazi", "dick", "pussy", "whore", "slut", "porn", "sex", "kill yourself", "kys", "hitler"];
+function clean(v, max, fallback) {
+  let n = String(v ?? "").replace(/[^\p{L}\p{N} _-]/gu, "").replace(/\s+/g, " ").trim().slice(0, max);
   const flat = n.toLowerCase().replace(/[\s_-]/g, "").replace(/0/g, "o").replace(/1/g, "i").replace(/3/g, "e").replace(/4/g, "a").replace(/5/g, "s");
-  if (!n || BAD.some((b) => flat.includes(b.replace(/\s/g, "")))) n = "Survivor";
+  if (!n || BAD.some((b) => flat.includes(b.replace(/\s/g, "")))) n = fallback;
   return n;
 }
+var cleanName = (v) => clean(v, 16, "Survivor");
 function cleanLook(v) {
   const out = {};
   for (const [k, list] of Object.entries(RULES.LOOKS)) if (typeof v?.[k] === "string" && list.includes(v[k])) out[k] = v[k];
@@ -3889,14 +3893,27 @@ var START = now();
 var TOD0 = +(process.env.START_TIME || 20);
 var worldTime = () => TOD0 + (now() - START);
 var players = /* @__PURE__ */ new Map();
+var uidName = /* @__PURE__ */ new Map();
+var byUid = (uid) => {
+  for (const q of players.values()) if (q.uid === uid && q.joined) return q;
+  return null;
+};
 var nextId = 1;
 var nextDrop = 1;
+var nextTeam = 1;
+var nextInvite = 1;
 var log = /* @__PURE__ */ new Map();
 var builds = /* @__PURE__ */ new Map();
 var drops = /* @__PURE__ */ new Map();
 var DROP_LIFE = 6;
 var logT = /* @__PURE__ */ new Map();
 var REGROW = { o: 150, p: 240 };
+var teams = /* @__PURE__ */ new Map();
+var teamOf = /* @__PURE__ */ new Map();
+var invites = /* @__PURE__ */ new Map();
+var TEAM_MAX = 5;
+var INVITE_LIFE = 30;
+var TEAM_GRACE = 300;
 var send = (p, m) => {
   if (p.ws.readyState === import_websocket.default.OPEN) p.ws.send(JSON.stringify(m));
 };
@@ -3912,6 +3929,135 @@ var num = (v, lo, hi) => {
   const n = Number(v);
   return Number.isFinite(n) && n >= lo && n <= hi ? n : null;
 };
+var joinedList = () => [...players.values()].filter((q) => q.joined);
+var mates = (a, b) => !!a.team && a.team === b.team;
+function teamView(t) {
+  const members = [...t.uids].map((u) => {
+    const q = byUid(u);
+    return q ? { id: q.id, uid: u, name: q.name, leader: u === t.leader, x: Math.round(q.x), y: Math.round(q.y), hp: q.hp, mhp: q.mhp, dead: q.dead, online: true } : { id: 0, uid: u, name: uidName.get(u) || "Survivor", leader: u === t.leader, online: false };
+  });
+  return { id: t.id, name: t.name, leaderId: byUid(t.leader)?.id ?? 0, friendlyFire: t.ff, uids: [...t.uids], members };
+}
+function teamSync(t, extra) {
+  const view = t && teams.has(t.id) ? teamView(t) : null;
+  if (t) for (const u of t.uids) {
+    const q = byUid(u);
+    if (q) send(q, { t: "team_state", team: view });
+  }
+  if (extra) send(extra, { t: "team_state", team: extra.team ? teamView(extra.team) : null });
+}
+function leaveTeam(p, why) {
+  const t = p.team;
+  if (!t) return;
+  t.uids.delete(p.uid);
+  teamOf.delete(p.uid);
+  p.team = null;
+  if (!t.uids.size) teams.delete(t.id);
+  else if (t.leader === p.uid) {
+    const next = [...t.uids].find((u) => byUid(u)) || [...t.uids][0];
+    t.leader = next;
+    const q = byUid(next);
+    if (q) send(q, { t: "team_notice", text: "You are now the team leader." });
+  }
+  for (const u of t.uids) {
+    const q = byUid(u);
+    if (q) send(q, { t: "team_notice", text: `${p.name} ${why}` });
+  }
+  teamSync(t, p);
+}
+function teamMsg(p, m) {
+  const t = p.team, lead = !!t && t.leader === p.uid;
+  const target = () => {
+    const q = players.get(int(m.to, 1, 1e9) ?? -1);
+    return q && q.joined ? q : null;
+  };
+  switch (m.t) {
+    case "team_create": {
+      if (t) return send(p, { t: "team_error", text: "Leave your team first." });
+      const nt = { id: nextTeam++, name: clean(m.name, 20, "") || `${p.name}'s team`, leader: p.uid, ff: true, uids: /* @__PURE__ */ new Set([p.uid]), emptyAt: 0 };
+      teams.set(nt.id, nt);
+      teamOf.set(p.uid, nt);
+      p.team = nt;
+      teamSync(nt);
+      send(p, { t: "team_notice", text: `Team "${nt.name}" created. Invite players near you.` });
+      return;
+    }
+    case "team_invite": {
+      const q = target();
+      if (!t) return send(p, { t: "team_error", text: "Create a team first." });
+      if (!q || q === p) return;
+      if (q.team) return send(p, { t: "team_error", text: `${q.name} is already in a team.` });
+      if (t.uids.size >= TEAM_MAX) return send(p, { t: "team_error", text: `Teams have at most ${TEAM_MAX} players.` });
+      for (const iv2 of invites.values()) if (iv2.team === t.id && iv2.to === q.id) return;
+      const iv = { id: nextInvite++, team: t.id, from: p.id, to: q.id, at: now() };
+      invites.set(iv.id, iv);
+      send(q, { t: "team_invite", inviteId: iv.id, teamName: t.name, fromId: p.id, fromName: p.name, expiresIn: INVITE_LIFE * 1e3 });
+      send(p, { t: "team_notice", text: `Invitation sent to ${q.name}.` });
+      return;
+    }
+    case "team_reply": {
+      const iv = invites.get(int(m.inviteId, 1, 1e9) ?? -1);
+      if (!iv || iv.to !== p.id) return;
+      invites.delete(iv.id);
+      const nt = teams.get(iv.team), from = players.get(iv.from);
+      if (!m.accept) {
+        if (from) send(from, { t: "team_notice", text: `${p.name} declined the invitation.` });
+        return;
+      }
+      if (!nt || now() - iv.at > INVITE_LIFE) return send(p, { t: "team_error", text: "That invitation has expired." });
+      if (p.team) return send(p, { t: "team_error", text: "Leave your team first." });
+      if (nt.uids.size >= TEAM_MAX) return send(p, { t: "team_error", text: "That team is full." });
+      nt.uids.add(p.uid);
+      teamOf.set(p.uid, nt);
+      p.team = nt;
+      for (const u of nt.uids) {
+        const q = byUid(u);
+        if (q && q !== p) send(q, { t: "team_notice", text: `${p.name} joined the team.` });
+      }
+      send(p, { t: "team_notice", text: `You joined ${nt.name}.` });
+      teamSync(nt);
+      return;
+    }
+    case "team_leave":
+      leaveTeam(p, "left the team.");
+      return;
+    case "team_kick": {
+      const q = target();
+      if (!t || !lead || !q || q === p || q.team !== t) return;
+      leaveTeam(q, "was removed from the team.");
+      send(q, { t: "team_notice", text: "You were removed from the team." });
+      return;
+    }
+    case "team_transfer": {
+      const q = target();
+      if (!t || !lead || !q || q.team !== t) return;
+      t.leader = q.uid;
+      teamSync(t);
+      for (const u of t.uids) {
+        const r = byUid(u);
+        if (r) send(r, { t: "team_notice", text: `${q.name} is now the team leader.` });
+      }
+      return;
+    }
+    case "team_ff": {
+      if (!t || !lead) return;
+      t.ff = !!m.enabled;
+      teamSync(t);
+      for (const u of t.uids) {
+        const r = byUid(u);
+        if (r) send(r, { t: "team_notice", text: `Friendly fire is now ${t.ff ? "ON" : "OFF"}.` });
+      }
+      return;
+    }
+    case "team_nearby": {
+      if (now() - p.nearAt < 0.8) return;
+      p.nearAt = now();
+      const list = joinedList().filter((q) => q !== p && !q.team).map((q) => ({ id: q.id, name: q.name, distance: Math.round(Math.hypot(q.x - p.x, q.y - p.y)) })).sort((a, b) => a.distance - b.distance).slice(0, 10);
+      send(p, { t: "team_nearby", players: list });
+      return;
+    }
+  }
+}
 function world(p, m) {
   if (m.k === "o") {
     const i = int(m.i, 0, 2e4), a = int(m.a, 0, 1e3);
@@ -3946,10 +4092,10 @@ function world(p, m) {
     const key = c + "," + r;
     if (builds.has(key)) return;
     const max = int(b.max, 1, 5e3) ?? 100;
-    builds.set(key, { id: b.id, owner: p.id, hp: max, max, open: false });
+    builds.set(key, { id: b.id, owner: p.uid, hp: max, max, open: false });
     p.placed++;
     const wb = { id: b.id, c, r, hp: max, max, open: false, crop: typeof b.crop === "string" ? b.crop.slice(0, 24) : void 0, grow: 0 };
-    const w = { k: "b", b: wb, by: p.id };
+    const w = { k: "b", b: wb, by: p.uid };
     log.set("b" + key, w);
     all({ t: "w", ...w }, p);
   } else if (m.k === "bx") {
@@ -3962,7 +4108,8 @@ function world(p, m) {
   } else if (m.k === "bd") {
     const key = String(m.key || ""), b = builds.get(key);
     if (!b) return;
-    if (b.owner !== p.id) {
+    const ownerTeam = teamOf.get(b.owner), allowed = b.owner === p.uid || !!ownerTeam && ownerTeam === p.team;
+    if (!allowed) {
       send(p, { t: "w", k: "bd", key, open: b.open });
       return;
     }
@@ -3972,7 +4119,8 @@ function world(p, m) {
   } else if (m.k === "bh") {
     const key = String(m.key || ""), b = builds.get(key), hp = int(m.hp, 1, 5e3);
     if (!b || hp === null) return;
-    if (hp > b.hp && b.owner !== p.id) return;
+    const ownerTeam = teamOf.get(b.owner);
+    if (hp > b.hp && b.owner !== p.uid && !(ownerTeam && ownerTeam === p.team)) return;
     b.hp = Math.min(hp, b.max);
     const lb = log.get("b" + key);
     if (lb) lb.b.hp = b.hp;
@@ -3984,6 +4132,10 @@ function pvp(p, m) {
   const w = String(m.w || "");
   if (!v || v === p || p.dead || v.dead || !v.joined) return;
   if (w !== "hand" && w !== p.held) return;
+  if (mates(p, v) && !p.team.ff) {
+    send(p, { t: "team_blocked", to: v.id });
+    return;
+  }
   const d = RULES.DMG[w] ?? RULES.DMG.hand;
   const t = now();
   const gun = Array.isArray(d), cool = gun ? d[2] * 0.8 : 0.22, range = gun ? d[1] + 40 : 100;
@@ -3995,6 +4147,22 @@ function pvp(p, m) {
   dmg = Math.max(1, Math.round(dmg));
   send(v, { t: "hurt", dmg, by: p.name, from: p.id, fx: p.x, fy: p.y, w });
   send(p, { t: "hit", to: v.id, dmg });
+}
+var SCORE_RATE = 260;
+var SCORE_BURST = 2500;
+function takeScore(p, v) {
+  const sc = int(v, 0, 1e8);
+  if (sc === null) return;
+  const t = now();
+  p.budget = Math.min(SCORE_BURST, p.budget + (t - p.scoreAt) * SCORE_RATE);
+  p.scoreAt = t;
+  if (sc <= p.score) {
+    if (sc === 0 && p.dead) p.score = 0;
+    return;
+  }
+  const gain = Math.min(sc - p.score, p.budget);
+  p.budget -= gain;
+  p.score += Math.floor(gain);
 }
 function message(p, raw) {
   let m;
@@ -4016,14 +4184,31 @@ function message(p, raw) {
     p.joined = true;
     p.name = cleanName(m.name);
     p.look = cleanLook(m.look);
+    const key = typeof m.key === "string" && /^[A-Za-z0-9_-]{16,64}$/.test(m.key) ? m.key : crypto.randomBytes(16).toString("hex");
+    p.uid = crypto.createHash("sha256").update("rustfall:" + key).digest("base64url").slice(0, 12);
+    uidName.set(p.uid, p.name);
+    for (const q of players.values()) if (q !== p && q.uid === p.uid && q.joined) {
+      send(q, { t: "dup" });
+      q.ws.close();
+    }
+    const tm = teamOf.get(p.uid);
+    if (tm && teams.has(tm.id)) {
+      p.team = tm;
+      tm.emptyAt = 0;
+    }
     for (const [k, t0] of logT) if (now() - t0 > (k[0] === "o" ? REGROW.o : REGROW.p) + 60) {
       log.delete(k);
       logT.delete(k);
     }
     const ds = [...drops.values()].filter((d) => now() - d.t < DROP_LIFE).map(({ t, ...d }) => ({ ...d, a: Math.round((now() - t) * 10) / 10 }));
-    send(p, { t: "hi", id: p.id, time: worldTime(), players: [...players.values()].filter((q) => q.joined).map((q) => [q.id, q.name, q.look]), log: [...log.values()], drops: ds });
-    all({ t: "pj", id: p.id, name: p.name, look: p.look }, p);
-    console.log(`join ${p.id} "${p.name}" (${[...players.values()].filter((q) => q.joined).length} online)`);
+    send(p, { t: "hi", id: p.id, uid: p.uid, time: worldTime(), players: joinedList().map((q) => [q.id, q.name, q.look, q.uid]), log: [...log.values()], drops: ds });
+    all({ t: "pj", id: p.id, name: p.name, look: p.look, uid: p.uid }, p);
+    if (p.team) teamSync(p.team);
+    console.log(`join ${p.id} "${p.name}" (${joinedList().length} online)`);
+    return;
+  }
+  if (m.t.startsWith("team_")) {
+    teamMsg(p, m);
     return;
   }
   switch (m.t) {
@@ -4035,6 +4220,11 @@ function message(p, raw) {
       p.dead = !!m.d;
       p.hp = int(m.hp, 0, 1e3) ?? p.hp;
       p.mhp = int(m.m, 1, 1e3) ?? p.mhp;
+      if (p.dead && !wasDead) {
+        p.score = 0;
+        p.budget = 0;
+      }
+      if (!p.dead) takeScore(p, m.sc);
       p.held = typeof m.h === "string" && (m.h === "" || ITEMS.has(m.h)) ? m.h : "";
       p.aim = a;
       if (p.at && d > 60 && d / dt > 420 && !(wasDead && !p.dead)) {
@@ -4049,6 +4239,7 @@ function message(p, raw) {
     case "pu": {
       p.name = cleanName(m.name);
       p.look = cleanLook(m.look);
+      uidName.set(p.uid, p.name);
       all({ t: "pu", id: p.id, name: p.name, look: p.look }, p);
       break;
     }
@@ -4065,9 +4256,10 @@ function message(p, raw) {
     case "dead": {
       const k = players.get(int(m.by, 1, 1e9) ?? -1);
       if (k && k !== p) {
-        send(k, { t: "kill", a: k.name, v: p.name, me: true });
-        all({ t: "kill", a: k.name, v: p.name }, k);
-      }
+        k.kills++;
+        send(k, { t: "kill", a: k.name, v: p.name, me: true, ai: k.id, vi: p.id });
+        all({ t: "kill", a: k.name, v: p.name, ai: k.id, vi: p.id }, k);
+      } else all({ t: "kill", a: "", v: p.name, vi: p.id, how: String(m.how || "").slice(0, 24) }, p);
       break;
     }
     case "drop": {
@@ -4101,11 +4293,17 @@ function message(p, raw) {
   }
 }
 setInterval(() => {
-  const list = [...players.values()].filter((p) => p.joined && p.at);
+  const list = joinedList().filter((p) => p.at);
   if (list.length < 2) return;
-  const snap = JSON.stringify({ t: "ps", p: list.map((p) => [p.id, Math.round(p.x * 10) / 10, Math.round(p.y * 10) / 10, p.aim, p.held, p.dead ? 1 : 0, p.hp, p.mhp]) });
+  const snap = JSON.stringify({ t: "ps", p: list.map((p) => [p.id, Math.round(p.x * 10) / 10, Math.round(p.y * 10) / 10, p.aim, p.held, p.dead ? 1 : 0, p.hp, p.mhp, p.team ? p.team.id : 0]) });
   for (const p of list) if (p.ws.readyState === import_websocket.default.OPEN) p.ws.send(snap);
 }, 1e3 / 15);
+setInterval(() => {
+  const list = joinedList().filter((p) => p.at).sort((a, b) => b.score - a.score || a.id - b.id);
+  if (!list.length) return;
+  const top = list.slice(0, 10).map((p) => [p.id, p.name, p.score, p.kills]);
+  list.forEach((p, i) => send(p, { t: "lb", top, r: i + 1, n: list.length, s: p.score }));
+}, 1e3);
 setInterval(() => {
   all({ t: "time", time: worldTime() });
 }, 15e3);
@@ -4115,12 +4313,42 @@ setInterval(() => {
     all({ t: "dgone", n: k });
   }
 }, 500);
+setInterval(() => {
+  for (const [k, iv] of invites) if (now() - iv.at > INVITE_LIFE) invites.delete(k);
+  for (const [k, t] of teams) {
+    const online = [...t.uids].some((u) => byUid(u));
+    if (online) {
+      t.emptyAt = 0;
+      continue;
+    }
+    if (!t.emptyAt) t.emptyAt = now();
+    else if (now() - t.emptyAt > TEAM_GRACE) {
+      teams.delete(k);
+      for (const u of t.uids) teamOf.delete(u);
+    }
+  }
+}, 5e3);
 var types = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".json": "application/json", ".webmanifest": "application/manifest+json", ".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp", ".svg": "image/svg+xml", ".woff2": "font/woff2", ".txt": "text/plain; charset=utf-8" };
+var json = (res, body) => {
+  res.writeHead(200, { "content-type": "application/json", "access-control-allow-origin": "*", "cache-control": "no-store" });
+  res.end(JSON.stringify(body));
+};
 var server = http.createServer((req, res) => {
   const url = (req.url || "/").split("?")[0];
   if (url === "/health") {
-    res.writeHead(200, { "content-type": "application/json", "access-control-allow-origin": "*", "cache-control": "no-store" });
-    res.end(JSON.stringify({ players: [...players.values()].filter((p) => p.joined).length, builds: builds.size, drops: drops.size, log: log.size, time: Math.round(worldTime()) }));
+    json(res, { name: NAME, players: joinedList().length, maxPlayers: MAX, teams: teams.size, builds: builds.size, drops: drops.size, log: log.size, time: Math.round(worldTime()) });
+    return;
+  }
+  if (url === "/servers") {
+    const host = String(req.headers["x-forwarded-host"] || req.headers.host || ""), secure = String(req.headers["x-forwarded-proto"] || "").includes("https") || /onrender\.com$|fly\.dev$/.test(host);
+    const self = { id: "this", name: NAME, region: REGION || void 0, wsUrl: (secure ? "wss://" : "ws://") + host + "/full", healthUrl: (secure ? "https://" : "http://") + host + "/health" };
+    let extra = [];
+    try {
+      extra = JSON.parse(process.env.SERVERS || "[]");
+    } catch {
+      extra = [];
+    }
+    json(res, { servers: [self, ...extra.filter((s) => s && typeof s.wsUrl === "string" && typeof s.healthUrl === "string")] });
     return;
   }
   let f = path.join(pub, path.normalize(decodeURIComponent(url)).replace(/^([/\\])+/, ""));
@@ -4159,14 +4387,52 @@ wss.on("connection", (ws) => {
     ws.close();
     return;
   }
-  const p = { id: nextId++, ws, name: "Survivor", look: {}, x: 0, y: 0, at: 0, aim: 0, held: "", dead: false, hp: 100, mhp: 100, hitAt: 0, animAt: 0, chatAt: -9, msgs: 0, win: 0, anims: 0, placed: 0, joined: false };
+  const p = {
+    id: nextId++,
+    uid: "",
+    ws,
+    name: "Survivor",
+    look: {},
+    x: 0,
+    y: 0,
+    at: 0,
+    aim: 0,
+    held: "",
+    dead: false,
+    hp: 100,
+    mhp: 100,
+    hitAt: 0,
+    animAt: 0,
+    chatAt: -9,
+    msgs: 0,
+    win: 0,
+    anims: 0,
+    placed: 0,
+    joined: false,
+    score: 0,
+    scoreAt: now(),
+    budget: 0,
+    kills: 0,
+    team: null,
+    invites: /* @__PURE__ */ new Map(),
+    nearAt: 0,
+    teamAt: 0
+  };
   players.set(p.id, p);
   ws.on("message", (raw) => message(p, String(raw)));
   ws.on("close", () => {
     players.delete(p.id);
     if (p.joined) {
       all({ t: "pl", id: p.id });
-      console.log(`leave ${p.id} (${[...players.values()].filter((q) => q.joined).length} online)`);
+      if (p.team) {
+        const t = p.team;
+        for (const u of t.uids) {
+          const q = byUid(u);
+          if (q) send(q, { t: "team_notice", text: `${p.name} went offline.` });
+        }
+        teamSync(t);
+      }
+      console.log(`leave ${p.id} (${joinedList().length} online)`);
     }
   });
 });
